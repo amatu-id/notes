@@ -540,7 +540,7 @@ dialog.pdlg{width:min(340px,calc(100vw - 32px))}
 <dialog id="pdlg" class="pdlg"></dialog>
 <noscript>Notes memerlukan JavaScript.</noscript>
 <script>// Notes — catatan dengan favorit, kategori, tag, checklist, arsip & sampah. Akun (nama pengguna + PIN) sama dengan Planner; data di Supabase (proyek saku-yuk), sinkron real time.
-const BUILD = '20261107-161828';
+const BUILD = '20261205-205952';
 const SB_URL = 'https://ieyqxmzztoxgpvwexbkj.supabase.co', SB_KEY = 'sb_publishable_o-PQxhkJJ8FG4mHYTUqEBw_uXv9n-eG'; // public key; tables closed, only nt_*/pl_* functions
 const ADMIN = 'admin';
 
@@ -663,17 +663,79 @@ const key = it => it.owner + '/' + it.id;
 const cacheKey = () => S.admin ? 'admin' : 'u.' + S.user;
 const notes = () => [...S.items.values()].filter(i => !i.deleted && i.kind === 'note' && (!S.admin || !S.owner || i.owner === S.owner));
 
-function saveCache() {
-  LS.set(cacheKey() + '.items', JSON.stringify([...S.items.values()]));
-  LS.set(cacheKey() + '.seq', String(S.seq));
-  if (!S.admin) LS.set(cacheKey() + '.queue', JSON.stringify([...S.queue]));
+// ---------- device copy of the notes (IndexedDB) ----------
+// It used to be in localStorage, whose 5 MB are shared by every app of the site. With pictures in notes it filled up
+// (2026-12-05: 3.3 MB): saving the copy failed without a sound (unsent edits lost on reload) and the portal could no
+// longer store its sign-in. Now IndexedDB 'pt-notes' (pt- = this device only: amatu.js never syncs it, Notes syncs itself)
+// keeps one record {items, seq, queue} per account. Without IndexedDB (rare private modes) the old localStorage way stays.
+const CDB = { p: null, ok: true, busy: false, want: new Map() };
+function cdb() {
+  return CDB.p || (CDB.p = new Promise(res => {
+    try {
+      const r = indexedDB.open('pt-notes', 1);
+      r.onupgradeneeded = () => { if (!r.result.objectStoreNames.contains('c')) r.result.createObjectStore('c'); };
+      r.onsuccess = () => { const db = r.result; db.onversionchange = () => { db.close(); CDB.p = null; }; res(db); };
+      r.onerror = () => res(null);
+    } catch { res(null); }
+  }));
 }
-function loadCache() {
+async function cGet(k) {
+  const db = await cdb(); if (!db) { CDB.ok = false; return undefined; }
+  return new Promise(res => { try { const q = db.transaction('c').objectStore('c').get(k); q.onsuccess = () => res(q.result); q.onerror = () => res(undefined); } catch { CDB.p = null; res(undefined); } });
+}
+async function cPut(k, v) {
+  const db = await cdb(); if (!db) return false;
+  return new Promise(res => { try { const t = db.transaction('c', 'readwrite'); t.objectStore('c').put(v, k); t.oncomplete = () => res(true); t.onerror = t.onabort = () => res(false); } catch { CDB.p = null; res(false); } });
+}
+function lsSave(k, v) {
+  LS.set(k + '.items', JSON.stringify(v.items)); LS.set(k + '.seq', String(v.seq));
+  if (k !== 'admin') LS.set(k + '.queue', JSON.stringify(v.queue));
+}
+function lsRead(k) {
+  const raw = LS.get(k + '.items'); if (raw == null) return null;
+  const v = { items: [], seq: Number(LS.get(k + '.seq') || 0), queue: [] };
+  try { v.items = JSON.parse(raw) || []; } catch {}
+  try { v.queue = JSON.parse(LS.get(k + '.queue') || '[]') || []; } catch {}
+  return v;
+}
+const lsDrop = k => { LS.del(k + '.items'); LS.del(k + '.seq'); LS.del(k + '.queue'); };
+function saveCache() {
+  if (S.loading) return;                         // the stored copy is being read: written once it is in
+  const k = cacheKey(), v = { items: [...S.items.values()], seq: S.seq, queue: S.admin ? [] : [...S.queue] };
+  if (!CDB.ok) return lsSave(k, v);
+  CDB.want.set(k, v); if (!CDB.busy) cFlush();
+}
+async function cFlush() {                        // one write at a time, always the newest state of each account
+  CDB.busy = true;
+  try {
+    while (CDB.want.size) {
+      const [k, v] = CDB.want.entries().next().value; CDB.want.delete(k);
+      if (!(await cPut(k, v)) && !(await cPut(k, v))) { CDB.ok = false; lsSave(k, v); }
+    }
+  } finally { CDB.busy = false; }
+}
+async function loadCache() {
+  const k = cacheKey(); S.loading = k;
   S.items = new Map(); S.queue = new Set(); S.seq = 0;
-  try { for (const it of JSON.parse(LS.get(cacheKey() + '.items') || '[]')) S.items.set(key(it), it); } catch {}
-  S.seq = Number(LS.get(cacheKey() + '.seq') || 0);
-  if (!S.admin) try { S.queue = new Set(JSON.parse(LS.get(cacheKey() + '.queue') || '[]')); } catch {}
   if (S.admin) try { S.users = JSON.parse(LS.get('admin.users') || '[]'); } catch {}
+  let v = await cGet(k);
+  const old = lsRead(k);                         // the localStorage copy of an older version (or of an old open tab)
+  if (old) {
+    if (!v) v = old;
+    else {                                       // both: the newer state of every note wins, nothing queued is dropped
+      const m = new Map(v.items.map(it => [key(it), it]));
+      for (const it of old.items) { const c = m.get(key(it)); if (!c || it.updated > c.updated) m.set(key(it), it); }
+      v = { items: [...m.values()], seq: Math.min(v.seq || 0, old.seq || 0), queue: [...new Set([...(v.queue || []), ...(old.queue || [])])] };
+    }
+  }
+  if (S.loading !== k) return;                   // signed out / other account meanwhile
+  const memI = S.items, memQ = S.queue;          // a note written in the first instant, before the copy was read
+  S.items = new Map(); for (const it of (v && v.items) || []) S.items.set(key(it), it);
+  for (const q of memQ) { const it = memI.get(q); if (it) S.items.set(q, it); }
+  S.queue = S.admin ? new Set() : new Set([...((v && v.queue) || []), ...memQ]); S.seq = Number((v && v.seq) || 0);
+  S.loading = null;
+  if (old && CDB.ok) { if (await cPut(k, { items: [...S.items.values()], seq: S.seq, queue: [...S.queue] })) lsDrop(k); }
+  else if (memQ.size) saveCache();
 }
 
 // ---------- categories (one 'meta' item per user) ----------
@@ -716,6 +778,7 @@ function pushSoon() { clearTimeout(pushTimer); pushTimer = setTimeout(syncNow, 4
 const denied = r => { if (r?.ok) return false; if (r?.pin) { needPin(r.pin); return true; } throw new Error('jawaban server tidak dikenal'); }; // a bad answer is a sync error, not a reason to throw the user out of the note
 async function syncNow() {
   if (!S.user && !S.admin) return;
+  if (S.loading) return;                         // runs again once the device copy is read
   if (S.sync.busy) { S.sync.again = true; return; }
   S.sync.busy = true; showSync(); let changed = false; const who = cacheKey();
   try {
@@ -786,7 +849,7 @@ function leaveEditor() { if (S.edit) flushEdit(); S.edit = null; S.unlocked.clea
 function needPin(code) { // server says this session's PIN is missing/wrong: back to the PIN screen
   const name = S.user; if (!name) return;
   leaveEditor(); liveStop(); LS.set('u.' + name + '.haspin', '1'); SS.del('pin.' + name);
-  S.user = null; S.pin = ''; S.items = new Map(); S.queue = new Set(); S.seq = 0;
+  S.user = null; S.pin = ''; S.items = new Map(); S.queue = new Set(); S.seq = 0; S.loading = null;
   S.gate = { name, msg: code === 'locked' ? PIN_MSG.locked : 'Akun ini memakai PIN. Masukkan PIN untuk melanjutkan.' };
   if (dlg().open) dlg().close(); render();
 }
@@ -814,7 +877,7 @@ async function login(raw, pass, remember, pin) {
     if (r) { S.hasPin = !!r.pin; if (r.pin) { LS.set('u.' + name + '.haspin', '1'); LS.set('u.' + name + '.pinhash', await pinHash(name, pin)); } else { LS.del('u.' + name + '.haspin'); LS.del('u.' + name + '.pinhash'); } }
     else S.hasPin = !!pin;
     if (pin) SS.set('pin.' + name, pin);
-    loadCache(); S.purged = false;
+    await loadCache(); S.purged = false;
     if (remember) LS.set('session', JSON.stringify({ user: name })); else { LS.del('session'); SS.set('user', name); }
     setTimeout(syncNow, 0);
   }
@@ -823,7 +886,7 @@ async function login(raw, pass, remember, pin) {
 }
 function logout() {
   leaveEditor(); liveStop(); LS.del('session'); SS.del('admin'); SS.del('user'); if (S.user) SS.del('pin.' + S.user); S.pin = ''; S.gate = null;
-  S.user = null; S.admin = false; S.pass = ''; S.items = new Map(); S.queue = new Set(); S.seq = 0; S.sync = { busy: false, again: false, at: null, err: '' };
+  S.loading = null; S.user = null; S.admin = false; S.pass = ''; S.items = new Map(); S.queue = new Set(); S.seq = 0; S.sync = { busy: false, again: false, at: null, err: '' };
   if (dlg().open) dlg().close(); render();
 }
 
@@ -2049,17 +2112,17 @@ window.addEventListener('pagehide', () => { if (S.edit) flushEdit(); });
 window.addEventListener('online', () => syncNow());
 window.addEventListener('focus', () => syncNow());
 
-function boot() {
+async function boot() {
   applyTheme(); checkUpdate(); tick();
   let s = null; try { s = JSON.parse(LS.get('session') || 'null'); } catch {}
   const ssUser = SS.get('user'), ssAdmin = SS.get('admin');
   if (s?.admin || ssAdmin) {
-    if (ssAdmin) { S.admin = true; S.pass = ssAdmin; loadCache(); render(); liveStart(); syncNow(); return; }
+    if (ssAdmin) { S.admin = true; S.pass = ssAdmin; await loadCache(); render(); liveStart(); syncNow(); return; }
     LS.del('session'); // admin password is never stored on the device; ask again
   } else if (s?.user || ssUser) {
     const name = s?.user || ssUser, pin = SS.get('pin.' + name) || '';
     if (LS.get('u.' + name + '.haspin') && !pin) { S.gate = { name, msg: '' }; render(); return; } // PIN asked on every new visit
-    S.user = name; S.pin = pin; S.hasPin = !!LS.get('u.' + name + '.haspin'); loadCache();
+    S.user = name; S.pin = pin; S.hasPin = !!LS.get('u.' + name + '.haspin'); await loadCache();
     if (S.sec === 'users') S.sec = 'all';
     render(); liveStart(); syncNow(); return;
   }
